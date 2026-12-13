@@ -1,0 +1,201 @@
+name: Compilar DUPLI
+
+# El código de DUPLI es privado; aquí (repositorio público) Actions es gratis.
+# Claude sube una rama build/… con pedido.txt (qué versión del código probar y si publicarla).
+# Este flujo descarga ese código con el secreto DUPLI_CODE_TOKEN (solo lectura del repo privado),
+# lo prueba en Windows, genera el instalador y, si se pide, lo publica como versión aquí.
+
+on:
+  push:
+    branches: ["build/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pruebas:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: codigo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pedido
+      - name: Leer el pedido
+        id: p
+        working-directory: pedido
+        run: |
+          $ref = (Select-String -Path pedido.txt -Pattern '^ref=(.+)$').Matches[0].Groups[1].Value.Trim()
+          $pub = (Select-String -Path pedido.txt -Pattern '^publicar=(.+)$').Matches[0].Groups[1].Value.Trim()
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          "publicar=$pub" >> $env:GITHUB_OUTPUT
+          Write-Host "Código: $ref · publicar: $pub"
+      - name: Comprobar el secreto
+        working-directory: pedido
+        env:
+          T: ${{ secrets.DUPLI_CODE_TOKEN }}
+        run: |
+          if (-not $env:T) { Write-Host "::error::Falta el secreto DUPLI_CODE_TOKEN (Settings › Secrets and variables › Actions)"; exit 1 }
+      - uses: actions/checkout@v4
+        with:
+          repository: locometopa/dupli
+          ref: ${{ steps.p.outputs.ref }}
+          token: ${{ secrets.DUPLI_CODE_TOKEN }}
+          path: codigo
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar librerías
+        run: |
+          python -m pip install --upgrade pip
+          pip install Pillow imagehash pillow-heif opencv-python-headless Send2Trash reverse-geocode numpy mutagen pypdfium2 onnxruntime imageio-ffmpeg pytest
+          python tools/get_fpcalc.py
+      - name: Ejecutar pruebas
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q -rf --tb=short tests 2>&1 | tee pytest.log || {
+            grep -E "^(FAILED|ERROR)|Error:|assert" pytest.log | head -n 15 | while IFS= read -r l; do echo "::error title=pruebas::${l:0:400}"; done
+            exit 1; }
+
+  instalador:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: codigo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pedido
+      - name: Leer el pedido
+        id: p
+        working-directory: pedido
+        run: |
+          $ref = (Select-String -Path pedido.txt -Pattern '^ref=(.+)$').Matches[0].Groups[1].Value.Trim()
+          $pub = (Select-String -Path pedido.txt -Pattern '^publicar=(.+)$').Matches[0].Groups[1].Value.Trim()
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          "publicar=$pub" >> $env:GITHUB_OUTPUT
+          Write-Host "Código: $ref · publicar: $pub"
+      - name: Comprobar el secreto
+        working-directory: pedido
+        env:
+          T: ${{ secrets.DUPLI_CODE_TOKEN }}
+        run: |
+          if (-not $env:T) { Write-Host "::error::Falta el secreto DUPLI_CODE_TOKEN (Settings › Secrets and variables › Actions)"; exit 1 }
+      - uses: actions/checkout@v4
+        with:
+          repository: locometopa/dupli
+          ref: ${{ steps.p.outputs.ref }}
+          token: ${{ secrets.DUPLI_CODE_TOKEN }}
+          path: codigo
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Leer la versión
+        id: v
+        run: |
+          $v = python -c "from dupli.version import APP_VERSION; print(APP_VERSION)"
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Versión $v"
+
+      - name: Instalar librerías
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+          python tools/get_fpcalc.py
+
+      - name: Generar DUPLI.exe
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name DUPLI
+          --icon dupli\assets\icon.ico
+          --add-data "dupli\assets;dupli\assets"
+          --collect-data reverse_geocode
+          --collect-all pypdfium2_raw
+          --collect-data pypdfium2
+          --collect-binaries onnxruntime
+          --collect-all imageio_ffmpeg
+          main.py
+
+      - name: Comprobar que DUPLI.exe arranca
+        env:
+          DUPLI_PROBAR_BUSCADOR: "1"
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $out = "$env:RUNNER_TEMP\comprobar-exe.txt"
+          $p = Start-Process dist\DUPLI\DUPLI.exe -ArgumentList "--comprobar", $out -Wait -PassThru
+          Get-Content $out
+          Write-Host ("::notice title=DUPLI.exe::" + ((Get-Content $out) -join " | "))
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path $out -Pattern "RESULTADO=OK")) { throw "DUPLI.exe no arranca bien" }
+          if (-not (Select-String -Path $out -Pattern "heic=True opencv=True")) { throw "Faltan librerías en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "musica=OK")) { throw "La música no funciona en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "documentos=OK")) { throw "Los documentos no funcionan en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "caras=OK")) { throw "El detector de caras no funciona en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "texto=OK")) { throw "El detector de texto no funciona en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "vigilancia=OK")) { throw "La vigilancia semanal no funciona en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "intimo=OK")) { throw "El detector de fotos íntimas no funciona en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "personas=OK")) { throw "El reconocimiento de personas no funciona en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "buscador=OK")) { throw "El buscador de fotos no funciona en DUPLI.exe" }
+          if (-not (Select-String -Path $out -Pattern "compresor=OK")) { throw "El compresor de vídeos no funciona en DUPLI.exe" }
+          # Repaso semanal sin ventana (como lo lanzaría la tarea de Windows)
+          $v = Start-Process dist\DUPLI\DUPLI.exe -ArgumentList "--vigilar", "--sin-aviso" -Wait -PassThru
+          $res = (Get-ItemProperty -Path "HKCU:\Software\DUPLI\DUPLI\vigilancia" -ErrorAction SilentlyContinue).resumen
+          if ($v.ExitCode -ne 0 -or -not $res) { throw "DUPLI --vigilar no guardó el repaso" }
+          Write-Host ("::notice title=Vigilancia semanal::" + $res.Substring(0, [Math]::Min(300, $res.Length)))
+
+      - name: Instalar Inno Setup si falta
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Crear el instalador
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=${{ steps.v.outputs.version }}" installer\dupli.iss'
+
+      - name: Probar instalar, abrir y desinstalar
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $setup = "dist\DUPLI-${{ steps.v.outputs.version }}-instalar.exe"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOLAUNCH" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "El instalador falló ($($p.ExitCode))" }
+          $app = "$env:LOCALAPPDATA\Programs\DUPLI"
+          $out = "$env:RUNNER_TEMP\comprobar-instalado.txt"
+          $p = Start-Process "$app\DUPLI.exe" -ArgumentList "--comprobar", $out -Wait -PassThru
+          Get-Content $out
+          Write-Host ("::notice title=DUPLI instalado::" + ((Get-Content $out) -join " | "))
+          if (-not (Select-String -Path $out -Pattern "RESULTADO=OK")) { throw "DUPLI instalado no arranca" }
+          if (-not (Select-String -Path $out -Pattern "instalado=True")) { throw "No se detecta como instalado" }
+          # una sola ventana: abrir DUPLI otra vez muestra la que ya estaba y se cierra
+          $p1 = Start-Process "$app\DUPLI.exe" -PassThru
+          Start-Sleep -Seconds 10
+          if ($p1.HasExited) { throw "DUPLI se cerró al abrirlo" }
+          $p2 = Start-Process "$app\DUPLI.exe" -PassThru
+          if (-not $p2.WaitForExit(20000)) { Stop-Process $p2 -Force; Stop-Process $p1 -Force; throw "Se abrió una segunda ventana de DUPLI" }
+          Start-Sleep -Seconds 2
+          if ($p1.HasExited) { throw "El primer DUPLI se cerró" }
+          $log = Get-Content "$env:LOCALAPPDATA\DUPLI\actividad.log" -Raw
+          if ($log -notmatch "otra vez") { Stop-Process $p1 -Force; throw "El primer DUPLI no recibió el aviso" }
+          Stop-Process $p1 -Force
+          Start-Sleep -Seconds 2
+          Write-Host "::notice title=Una sola ventana::El segundo DUPLI se cerró y el primero mostró su ventana"
+          # instalar encima (como hace una actualización) no debe fallar
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOLAUNCH" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Reinstalar encima falló" }
+          $p = Start-Process "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait -PassThru
+          Start-Sleep -Seconds 3
+          if (Test-Path "$app\DUPLI.exe") { throw "El desinstalador no quitó DUPLI" }
+          Write-Host "Instalar, abrir, actualizar encima y desinstalar: OK"
+
+      - name: Publicar la versión
+        if: steps.p.outputs.publicar == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          gh release view "v$env:VERSION" --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "La versión $env:VERSION ya estaba publicada"; exit 0 }
+          python -c "import re,os; t=open('CHANGELOG.md',encoding='utf-8').read(); m=re.search(r'^## '+re.escape(os.environ['VERSION'])+r'\b.*?\n(.*?)(?=^## |\Z)', t, re.S|re.M); open('notas.md','w',encoding='utf-8').write((m.group(1) if m else 'Nueva versión de DUPLI.').strip()+'\n')"
+          gh release create "v$env:VERSION" "dist\DUPLI-$env:VERSION-instalar.exe" --repo $env:GITHUB_REPOSITORY --target main --title "DUPLI $env:VERSION" --notes-file notas.md
+          if ($LASTEXITCODE -ne 0) { throw "No se pudo publicar la versión" }
